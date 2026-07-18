@@ -635,6 +635,15 @@ def run_conversation(
     user_message = _ctx.user_message
     original_user_message = _ctx.original_user_message
     messages = _ctx.messages
+    # Strip any stale assess scaffolding from previous session/turn — the
+    # assess blocks below re-inject fresh ones when they fire.  This invariant
+    # guarantees at most one [assess]+synthetic-assistant pair exists in
+    # messages at any time, even across session resumes or assess failures.
+    try:
+        from agent.assess_me import strip_assess_scaffolding
+        strip_assess_scaffolding(messages)
+    except Exception:
+        pass
     conversation_history = _ctx.conversation_history
     active_system_prompt = _ctx.active_system_prompt
     effective_task_id = _ctx.effective_task_id
@@ -870,6 +879,8 @@ def run_conversation(
                 api_msg.pop("finish_reason")
             # Strip internal thinking-prefill marker
             api_msg.pop("_thinking_prefill", None)
+            # Strip assess synthetic flag — internal routing only, not for API
+            api_msg.pop("_assess_synthetic", None)
             # Strip Codex Responses API fields (call_id, response_item_id) for
             # strict providers like Mistral, Fireworks, etc. that reject unknown fields.
             # Uses new dicts so the internal messages list retains the fields
@@ -5083,7 +5094,41 @@ def run_conversation(
                 
                 # Save session log incrementally (so progress is visible even if interrupted)
                 agent._session_messages = messages
-                
+
+                # ── Periodic self-assessment ────────────────────────
+                # Every N LLM responses, check if the agent is on-track.
+                if agent.assess_interval > 0 and api_call_count > 0 and api_call_count % agent.assess_interval == 0:
+                    try:
+                        from agent.assess_me import (
+                            assess_conversation,
+                            build_assessment_message,
+                            strip_assess_scaffolding,
+                        )
+
+                        # Strip stale assess scaffolding before adding new ones
+                        strip_assess_scaffolding(messages)
+                        _assess_result = assess_conversation(messages, scenario="periodic")
+                        if _assess_result and _assess_result.get("status") in ("needs_correction", "off_track"):
+                            _assess_msg = build_assessment_message(
+                                text=_assess_result.get("next_action") or "",
+                                issues=_assess_result.get("issues"),
+                                suggestions=_assess_result.get("suggestions"),
+                            )
+                            messages.append({
+                                "role": "assistant",
+                                "content": "",
+                                "finish_reason": "periodic_assess",
+                                "_assess_synthetic": True,
+                            })
+                            messages.append(_assess_msg)
+                            agent._session_messages = messages
+                            logger.info(
+                                "periodic assess triggered at iteration %d — injected",
+                                api_call_count,
+                            )
+                    except Exception:
+                        logger.debug("periodic assess check failed", exc_info=True)
+
                 # Continue loop for next response
                 continue
             
@@ -5432,6 +5477,7 @@ def run_conversation(
                         messages[-1].get("_thinking_prefill")
                         or messages[-1].get("_empty_recovery_synthetic")
                         or messages[-1].get("_empty_terminal_sentinel")
+                        or messages[-1].get("_assess_synthetic")
                     )
                 ):
                     messages.pop()
@@ -5588,6 +5634,58 @@ def run_conversation(
                     _pending_verification_response = final_response
                     final_response = None
                     continue
+
+                # ── Finish-stop self-assessment ────────────────────────
+                # When the model tries to finish, optionally assess the output.
+                # If the assessment finds quality issues, inject a follow-up
+                # and continue the loop so the model can self-correct.
+                _MAX_FINISH_STOP_NUDGES = 3
+                if (
+                    agent.assess_on_stop
+                    and finish_reason == "stop"
+                    and getattr(agent, "_finish_stop_assess_count", 0) < _MAX_FINISH_STOP_NUDGES
+                ):
+                    try:
+                        from agent.assess_me import (
+                            assess_conversation,
+                            build_assessment_message,
+                            strip_assess_scaffolding,
+                        )
+
+                        # Append final_msg so assess can evaluate the current
+                        # response. If assess says it's bad, we pop it back.
+                        messages.append(final_msg)
+                        # Strip stale assess scaffolding before injecting
+                        strip_assess_scaffolding(messages)
+                        _assess_result = assess_conversation(messages, scenario="finish_stop")
+                        if _assess_result and _assess_result.get("status") in ("needs_correction", "off_track"):
+                            agent._finish_stop_assess_count += 1
+                            # Pop the bad output — it was assessed as wrong, so
+                            # the model should never see it in history. Only
+                            # the assess corrective message stays.
+                            messages.pop()
+                            messages.append(build_assessment_message(
+                                text=_assess_result.get("next_action") or "",
+                                issues=_assess_result.get("issues"),
+                                suggestions=_assess_result.get("suggestions"),
+                            ))
+                            agent._session_messages = messages
+                            logger.info(
+                                "finish-stop assess injected (attempt %d)",
+                                agent._finish_stop_assess_count,
+                            )
+                            _pending_verification_response = final_response
+                            final_response = None
+                            continue
+                        # Good output — keep final_msg in messages and proceed
+                        # to exit. strip_assess_scaffolding may have popped
+                        # old scaffolding, but final_msg stays.
+                    except Exception:
+                        logger.debug("finish-stop assess check failed", exc_info=True)
+                        # On exception, final_msg may or may not be in
+                        # messages. Ensure it is.
+                        if messages and messages[-1] is not final_msg:
+                            messages.append(final_msg)
 
                 messages.append(final_msg)
                 

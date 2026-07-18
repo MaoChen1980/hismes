@@ -429,6 +429,8 @@ def load_cli_config() -> Dict[str, Any]:
             "prefill_messages_file": "",
             "reasoning_effort": "",
             "service_tier": "",
+            "assess_interval": 10,     # Self-assessment: 0 = disabled, N = every N turns
+            "assess_on_stop": True,    # Assess before finalizing a turn
             "personalities": {
                 "helpful": "You are a helpful, friendly AI assistant.",
                 "concise": "You are a concise assistant. Keep responses brief and to the point.",
@@ -3900,7 +3902,11 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
                 self.max_turns = 90
         else:
             self.max_turns = 90
-        
+
+        # Self-assessment config
+        self.assess_interval = int(CLI_CONFIG["agent"].get("assess_interval", 0))
+        self.assess_on_stop = bool(CLI_CONFIG["agent"].get("assess_on_stop", False))
+
         # Parse and validate toolsets
         self.enabled_toolsets = toolsets
         self.disabled_toolsets = CLI_CONFIG["agent"].get("disabled_toolsets") or []
