@@ -141,6 +141,7 @@ from gateway.platforms.base import (
     cache_audio_from_bytes,
     cache_image_from_bytes,
 )
+from gateway.platforms.helpers import convert_table_to_bullets
 from gateway.status import acquire_scoped_lock, release_scoped_lock
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write, env_float, env_int
@@ -555,6 +556,87 @@ def _coerce_int(value: Any, default: Optional[int] = None, min_value: int = 0) -
 def _coerce_required_int(value: Any, default: int, min_value: int = 0) -> int:
     parsed = _coerce_int(value, default=default, min_value=min_value)
     return default if parsed is None else parsed
+
+
+# ---------------------------------------------------------------------------
+# Soft-break materialization for Feishu post ``md`` rendering
+# ---------------------------------------------------------------------------
+
+# Block-level element start patterns.  When a line begins with one of these,
+# the preceding newline is a structural boundary rather than a soft break.
+_MATERIALIZE_BLOCK_START_RE = re.compile(
+    r'^\s*(?:```|#{1,6}\s|[-*+]\s|\d+[.)]\s|>\s?|---+\s*$)'
+)
+# Current-line structural boundary (excludes blockquote, which can have
+# lazy continuation).  When the current line matches this, the newline
+# after it is a structural boundary and SHOULD NOT be materialized.
+_MATERIALIZE_CURRENT_BLOCK_RE = re.compile(
+    r'^\s*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|---+\s*$)'
+)
+
+
+def _materialize_soft_breaks(text: str) -> str:
+    """Convert CommonMark soft breaks to hard breaks for Feishu post md rendering.
+
+    Feishu's ``{"tag": "md"}`` renderer collapses bare ``\\n`` inside paragraphs
+    (CommonMark soft breaks).  Prepending two spaces before each structural
+    newline upgrades it to a CommonMark hard break so Feishu preserves the
+    line break.
+
+    Content inside fenced code blocks, blank lines, existing hard breaks,
+    and block-structural boundaries (before a new list item, heading, etc.)
+    are left untouched.
+    """
+    if "\n" not in text:
+        return text
+
+    lines = text.splitlines(keepends=True)
+    result: "list[str]" = []
+    in_fence = False
+
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+
+        # Track fenced code block state
+        if stripped.startswith("```"):
+            result.append(line)
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            result.append(line)
+            continue
+
+        # Preserve blank lines and already-existing hard breaks
+        if not stripped or line.rstrip("\r\n").endswith("  "):
+            result.append(line)
+            continue
+
+        # If the current line starts a block-level element (heading,
+        # list item, code fence, hr, blockquote), the newline after
+        # it is a structural boundary -- do not materialize.
+        # Also check if the next line is blank or starts a block-level
+        # element.
+        current_is_block = bool(_MATERIALIZE_CURRENT_BLOCK_RE.match(stripped))
+        next_is_structural = False
+        if i + 1 < len(lines):
+            ns = lines[i + 1].strip()
+            next_is_structural = (
+                not ns or bool(_MATERIALIZE_BLOCK_START_RE.match(ns))
+            )
+
+        if current_is_block or next_is_structural:
+            result.append(line)
+            continue
+
+        # This is a soft break within a paragraph -- materialize it
+        if line.endswith("\r\n"):
+            result.append(line[:-2] + "  \r\n")
+        elif line.endswith("\n"):
+            result.append(line[:-1] + "  \n")
+        else:
+            result.append(line)
+
+    return "".join(result)
 
 
 # ---------------------------------------------------------------------------
@@ -4533,14 +4615,15 @@ class FeishuAdapter(BasePlatformAdapter):
     # =========================================================================
 
     def _build_outbound_payload(self, content: str) -> tuple[str, str]:
-        # Feishu post-type 'md' elements do not render markdown tables; sending
-        # table content as post causes the message to appear blank on the client.
-        # Force plain text for anything that looks like a markdown table.
+        # Feishu post-type 'md' elements do not render markdown tables natively.
+        # Convert GFM tables to bold-heading + bullet groups so the remainder
+        # of the message can be sent as a rich post with full markdown support.
         if _MARKDOWN_TABLE_RE.search(content):
-            text_payload = {"text": content}
-            return "text", json.dumps(text_payload, ensure_ascii=False)
+            content = convert_table_to_bullets(content)
         if _MARKDOWN_HINT_RE.search(content):
-            return "post", _build_markdown_post_payload(content)
+            return "post", _build_markdown_post_payload(
+                _materialize_soft_breaks(content)
+            )
         text_payload = {"text": content}
         return "text", json.dumps(text_payload, ensure_ascii=False)
 
