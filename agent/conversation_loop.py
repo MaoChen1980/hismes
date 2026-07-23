@@ -5872,9 +5872,25 @@ def run_conversation(
                                     "finish-stop assess: no issues found, final_msg retained, continuing to verification"
                                 )
                             else:
-                                # Issues found: remove final_msg, inject feedback, continue the loop
+                                # Issues found: remove final_msg, inject feedback, continue the loop.
+                                #
+                                # CRITICAL: strip orphaned tool results that follow the assistant
+                                # message. After tool execution, messages = [...user, assistant(t, c), tool, tool].
+                                # After continue: next API call should NOT see dangling tool results
+                                # without their preceding assistant message — that breaks role alternation
+                                # and can confuse the model. We strip the assistant message AND its
+                                # tool results (the entire tool-call unit from the previous iteration)
+                                # so the model re-executes the whole sequence on the next turn.
                                 _assess_continue = True
                                 messages.pop()  # Remove final_msg from messages
+                                # Strip trailing assistant message + consecutive tool results:
+                                # this is the tool-call unit from the previous iteration that is now
+                                # incomplete (its conclusion was rejected). Strip the whole unit so the
+                                # model re-executes cleanly without orphaned tool results.
+                                while messages and messages[-1].get("role") == "tool":
+                                    messages.pop()
+                                if messages and messages[-1].get("role") == "assistant":
+                                    messages.pop()
 
                                 _assess_msg = build_finish_stop_assessment_message(
                                     status=_assess_result.get("status", "needs_correction"),

@@ -181,72 +181,91 @@ def assess_conversation(
             )
             return parsed
 
-        # Retry with a stricter prompt
+        # Retry with a stricter prompt — replace the last message (don't append)
+        # so the retry sends a clean, minimal instruction without accumulated context.
         logger.warning(
             "assess_me response not JSON (attempt %d, preview=%s), retrying",
             attempt,
             _text[:120],
         )
-        assess_messages.append({
+        assess_messages[-1] = {
             "role": "user",
             "content": "只输出 JSON（格式见上方示例），不要输出任何其他内容。示例：\n```json\n{\"status\":\"on_track\",\"issues\":[],\"suggestions\":[],\"blocker\":null,\"next_action\":null}\n```",
-        })
+        }
 
     logger.warning("assess_me non-JSON after retry: %s…", (_text or "")[:120])
     return None
 
 
 def _extract_json(text: str) -> dict | None:
-    """Extract a JSON object from *text*, handling any surrounding text.
+    """Extract a JSON dict from *text*, which may have surrounding explanation text.
 
-    Uses regex to find the first {...} or [...,...] structure and attempts
-    to decode it. Also strips markdown fences.
+    Handles four cases:
+    1. Bare JSON: text starts with '{'
+    2. Markdown-fenced JSON: ```json ... ``` or just ``` ... ```
+    3. JSON after explanation text: model writes "分析：" before the JSON
+    4. Escaped JSON string literal: "{\"status\":\"...\"}"
+
+    Uses json.JSONDecoder.raw_decode which stops at the first valid JSON
+    object it encounters, correctly handling nested structures.
     """
     s = text.strip()
 
-    decoder = json.JSONDecoder()
+    # Strip leading markdown fences (```json ... or ``` ...).
+    fence_stripped = 0
+    if s.startswith("```"):
+        fl_idx = s.find("\n")
+        if fl_idx >= 0:
+            s = s[fl_idx + 1:]
+            fence_stripped = 1
 
-    def _try_decode(string: str) -> dict | None:
-        """Decode *string* as JSON; handle escaped-JSON string case."""
-        try:
-            obj, _ = decoder.raw_decode(string)
-        except json.JSONDecodeError:
-            return None
+    # Strip trailing markdown fences.
+    if s.rstrip().endswith("```"):
+        s = s[: s.rstrip().rfind("```")]
+
+    # Try the whole stripped string first.
+    decoder = json.JSONDecoder()
+    try:
+        obj, end_idx = decoder.raw_decode(s)
         if isinstance(obj, dict):
             return obj
-        # Model sometimes outputs JSON as a string literal.
-        if isinstance(obj, str) and obj.startswith(("{", "[")):
+        # Got a non-dict at position 0 — skip ahead and keep trying.
+    except json.JSONDecodeError:
+        end_idx = 0
+
+    # Find the first '{' and use raw_decode's position tracking to determine
+    # the exact JSON extent. Bound strictly by len(s) — never search past EOF.
+    pos = s.find("{", end_idx)
+    while pos >= 0 and pos < len(s):
+        try:
+            obj, consumed = decoder.raw_decode(s[pos:])
+        except json.JSONDecodeError:
+            pos = s.find("{", pos + 1)
+            continue
+
+        if isinstance(obj, dict):
+            return obj
+        # Consumed non-dict (e.g. a JSON string or array), move past it.
+        pos += consumed
+        pos = s.find("{", pos)
+
+    # Fallback: handle escaped JSON string literal "{\"status\":\"on_track\"}".
+    pos = s.find('"')
+    while pos >= 0 and pos < len(s):
+        try:
+            obj, consumed = decoder.raw_decode(s[pos:])
+        except json.JSONDecodeError:
+            pos = s.find('"', pos + 1)
+            continue
+        if isinstance(obj, str) and obj.startswith("{"):
             try:
                 inner, _ = decoder.raw_decode(obj)
                 if isinstance(inner, dict):
                     return inner
             except json.JSONDecodeError:
                 pass
-        return None
-
-    # Strip leading markdown fences.
-    s = re.sub(r"^```json\s*\n?", "", s)
-    s = re.sub(r"^```\w*\s*\n?", "", s)
-
-    # Try direct decode of the whole thing first.
-    result = _try_decode(s)
-    if result is not None:
-        return result
-
-    # Regex approach: find the first { ... } block and try to decode it.
-    # Use a large max_depth to handle deeply nested objects.
-    for m in re.finditer(r"\{[\s\S]*?\}", s):
-        candidate = m.group(0)
-        result = _try_decode(candidate)
-        if result is not None:
-            return result
-
-    # Also try array syntax for completeness.
-    for m in re.finditer(r"\[[\s\S]*?\]", s):
-        candidate = m.group(0)
-        result = _try_decode(candidate)
-        if result is not None:
-            return result
+        pos += consumed
+        pos = s.find('"', pos)
 
     return None
 
