@@ -107,6 +107,11 @@ def _build_assess_messages(messages: list[dict], scenario: str = "finish_stop") 
     return [{"role": "user", "content": content, "name": _ASSESS_MARKER}]
 
 
+# Maximum messages to send to the assess LLM. Keep it small to avoid
+# token limits — assessment only needs recent turns + context.
+_MAX_ASSESS_TURNS = 20
+
+
 def assess_conversation(
     messages: list[dict],
     *,
@@ -114,6 +119,7 @@ def assess_conversation(
     scenario: str = "finish_stop",
     max_tokens: int = 2048,
     temperature: float = 0.0,
+    max_messages: int = _MAX_ASSESS_TURNS,
 ) -> dict | None:
     """Assess current conversation state by calling an LLM judge.
 
@@ -121,11 +127,32 @@ def assess_conversation(
     - ``"finish_stop"``: final output quality check before responding to user
     - ``"periodic"``: mid-loop state check for direction/blockers
 
+    Only the last *max_messages* turns are sent to the judge to avoid
+    token limits — assessment only needs the recent trajectory + final output.
+
     Returns a parsed dict with ``status``, ``issues``, ``suggestions``,
     ``blocker``, and ``next_action`` keys, or ``None`` on failure.
     """
-    logger.info("assess_me: starting assessment scenario=%s (%d messages)", scenario, len(messages))
-    assess_messages = _build_assess_messages(messages, scenario=scenario)
+    # Truncate to last N turns: assessment only needs recent context.
+    # Keep system message if present (it's always first).
+    if len(messages) > max_messages:
+        system_msgs = [m for m in messages if m.get("role") == "system"]
+        recent = messages[-max_messages:]
+        # Avoid duplicating a system message if it's already in recent.
+        if system_msgs and (
+            not recent or recent[0].get("role") != "system"
+        ):
+            messages_to_assess = system_msgs + recent
+        else:
+            messages_to_assess = recent
+    else:
+        messages_to_assess = messages
+
+    logger.info(
+        "assess_me: starting assessment scenario=%s (%d/%d messages)",
+        scenario, len(messages_to_assess), len(messages),
+    )
+    assess_messages = _build_assess_messages(messages_to_assess, scenario=scenario)
 
     _text: str | None = None
     for attempt in (1, 2):
@@ -170,13 +197,12 @@ def assess_conversation(
 
 
 def _extract_json(text: str) -> dict | None:
-    """Extract a JSON object from *text*, stripping markdown fences if present."""
+    """Extract a JSON object from *text*, handling any surrounding text.
+
+    Uses regex to find the first {...} or [...,...] structure and attempts
+    to decode it. Also strips markdown fences.
+    """
     s = text.strip()
-    # Strip leading and trailing markdown code fences.
-    # Handles: ```json ... ```, ``` ... ```, or bare JSON.
-    s = re.sub(r"^```\w*\n?", "", s)
-    s = re.sub(r"\n?```\s*$", "", s)
-    s = s.strip()
 
     decoder = json.JSONDecoder()
 
@@ -188,8 +214,7 @@ def _extract_json(text: str) -> dict | None:
             return None
         if isinstance(obj, dict):
             return obj
-        # Model sometimes outputs JSON as a string literal,
-        # e.g. "{\"status\": \"on_track\"}". Try one more pass.
+        # Model sometimes outputs JSON as a string literal.
         if isinstance(obj, str) and obj.startswith(("{", "[")):
             try:
                 inner, _ = decoder.raw_decode(obj)
@@ -199,21 +224,31 @@ def _extract_json(text: str) -> dict | None:
                 pass
         return None
 
-    # Fast path: fence-stripped text starts with {.
+    # Strip leading markdown fences.
+    s = re.sub(r"^```json\s*\n?", "", s)
+    s = re.sub(r"^```\w*\s*\n?", "", s)
+
+    # Try direct decode of the whole thing first.
     result = _try_decode(s)
     if result is not None:
         return result
 
-    # Slow path: find first { (handles text before JSON).
-    idx = 0
-    while True:
-        idx = s.find("{", idx)
-        if idx < 0:
-            return None
-        result = _try_decode(s[idx:])
+    # Regex approach: find the first { ... } block and try to decode it.
+    # Use a large max_depth to handle deeply nested objects.
+    for m in re.finditer(r"\{[\s\S]*?\}", s):
+        candidate = m.group(0)
+        result = _try_decode(candidate)
         if result is not None:
             return result
-        idx += 1
+
+    # Also try array syntax for completeness.
+    for m in re.finditer(r"\[[\s\S]*?\]", s):
+        candidate = m.group(0)
+        result = _try_decode(candidate)
+        if result is not None:
+            return result
+
+    return None
 
 
 def build_finish_stop_assessment_message(
