@@ -169,8 +169,6 @@ _MARKDOWN_HINT_RE = re.compile(
     r"|(^>\s)",
     re.MULTILINE,
 )
-# Backwards-compatible alias retained because external callers reference it.
-_MARKDOWN_TABLE_RE = re.compile(r"^\|.*\|\n\|[-|: ]+\|", re.MULTILINE)
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 _MARKDOWN_FENCE_OPEN_RE = re.compile(r"^```([^\n`]*)\s*$")
 _MARKDOWN_FENCE_CLOSE_RE = re.compile(r"^```\s*$")

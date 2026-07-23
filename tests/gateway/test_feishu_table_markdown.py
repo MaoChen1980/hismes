@@ -24,8 +24,7 @@ def _call_build_outbound_payload(content: str) -> tuple[str, str]:
     """Invoke ``_build_outbound_payload`` on a bare adapter instance.
 
     ``_build_outbound_payload`` is a method that only uses module-level
-    helpers (``_MARKDOWN_TABLE_RE``, ``_MARKDOWN_HINT_RE``,
-    ``_build_markdown_post_payload``) and never touches ``self.*``, so a bare
+    helpers (``_MARKDOWN_HINT_RE``, ``_build_markdown_post_payload``) and never touches ``self.*``, so a bare
     object is sufficient.
     """
     inst = object.__new__(_adapter.FeishuAdapter)
@@ -111,7 +110,7 @@ def test_table_combined_with_other_markdown_does_not_downgrade():
     """A message that mixes a table with surrounding markdown must also
     take the ``post`` path.
 
-    The old ``_MARKDOWN_TABLE_RE`` branch returned ``text`` unconditionally
+    The old table-downgrade branch returned ``text`` unconditionally
     and stripped all the surrounding markdown formatting, so a Feishu
     reader saw literal pipes and lost the prose framing the table.
     """
