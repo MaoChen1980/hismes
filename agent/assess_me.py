@@ -107,9 +107,9 @@ def _build_assess_messages(messages: list[dict], scenario: str = "finish_stop") 
     return [{"role": "user", "content": content, "name": _ASSESS_MARKER}]
 
 
-# Maximum messages to send to the assess LLM. Keep it small to avoid
-# token limits — assessment only needs recent turns + context.
-_MAX_ASSESS_TURNS = 20
+# Maximum messages to send to the assess LLM (≈ 20 iterations of
+# assistant+tool messages, enough to capture a full reasoning trajectory).
+_MAX_ASSESS_TURNS = 60
 
 
 def assess_conversation(
