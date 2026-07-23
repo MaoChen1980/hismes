@@ -1062,6 +1062,11 @@ DEFAULT_CONFIG = {
         # a human as chat noise. Doc/markdown/skill-only edits never fire it.
         # Set true to force on everywhere, or false to disable.
         "verify_on_stop": "auto",
+        # Periodic mid-loop assessment interval. Every N API tool-call iterations,
+        # the agent runs a trajectory check for direction drift, logic issues,
+        # repeated failures, or unverified assumptions. Default is 10 (every 10
+        # tool calls). Set to 0 to disable.
+        "assess_interval": 10,
         # Staged inactivity warning: send a warning to the user at this
         # threshold before escalating to a full timeout.  The warning fires
         # once per run and does not interrupt the agent.  0 = disable warning.

@@ -5413,7 +5413,69 @@ def run_conversation(
                 
                 # Save session log incrementally (so progress is visible even if interrupted)
                 agent._session_messages = messages
-                
+
+                # ── Periodic assessment ──────────────────────────────────────────────
+                # Every N API calls (configurable via assess_interval), run a mid-loop
+                # assessment to check for direction drift, logic issues, or repeated failures.
+                # Timing: runs AFTER tool execution, so it evaluates the CURRENT round's
+                # output including the latest tool results.
+                #
+                # Data flow: messages contains all history up to and including the current
+                # tool execution results.
+                _periodic_assess_enabled = getattr(agent, "_assess_interval", None)
+                if (
+                    _periodic_assess_enabled
+                    and api_call_count > 0
+                    and api_call_count % _periodic_assess_enabled == 0
+                ):
+                    try:
+                        from agent.assess_me import (
+                            assess_conversation,
+                            build_finish_stop_assessment_message,
+                            is_assessment_message,
+                        )
+
+                        # Strip any prior assessment messages BEFORE evaluating.
+                        # Invariant: messages contains AT MOST ONE assess message at any time.
+                        _prior_assess_count = sum(1 for m in messages if is_assessment_message(m))
+                        messages[:] = [m for m in messages if not is_assessment_message(m)]
+                        if _prior_assess_count > 0:
+                            logger.debug(
+                                "periodic assess: stripped %d prior assess message(s) before evaluation",
+                                _prior_assess_count,
+                            )
+
+                        _periodic_result = assess_conversation(
+                            messages=messages,
+                            scenario="periodic",
+                        )
+                        if _periodic_result and _periodic_result.get("status") != "on_track":
+                            # Issues found: inject feedback and continue the loop
+                            _periodic_msg = build_finish_stop_assessment_message(
+                                status=_periodic_result.get("status", "needs_correction"),
+                                issues=_periodic_result.get("issues"),
+                                suggestions=_periodic_result.get("suggestions"),
+                                blocker=_periodic_result.get("blocker"),
+                                next_action=_periodic_result.get("next_action"),
+                                scenario="periodic",
+                            )
+                            messages.append(_periodic_msg)
+                            agent._session_messages = messages
+                            logger.debug(
+                                "periodic assess: issues found at call #%d, status=%s, issues=%d, injected feedback",
+                                api_call_count,
+                                _periodic_result.get("status"),
+                                len(_periodic_result.get("issues", [])),
+                            )
+                        else:
+                            # No issues: let the agent loop continue on its own
+                            logger.debug(
+                                "periodic assess: no issues at call #%d, continuing normally",
+                                api_call_count,
+                            )
+                    except Exception:
+                        logger.debug("periodic assess check failed at call #%d", api_call_count)
+
                 # Continue loop for next response
                 continue
             
@@ -5765,6 +5827,99 @@ def run_conversation(
                     )
                 ):
                     messages.pop()
+
+                # ── Assess finish=stop conclusion ─────────────────────────────────
+                # When the agent tries to stop with finish_reason='stop' and no
+                # tool_calls, run an assessment. If issues are found, inject
+                # feedback and continue the agent loop.
+                #
+                # Data flow: messages does NOT contain final_msg yet (built but
+                # not appended). The assess_conversation call receives the full
+                # history up to the last assistant turn, which includes tool
+                # results but not the current conclusion being evaluated.
+                _assess_continue = False
+                if finish_reason == "stop" and final_msg and not final_msg.get("tool_calls"):
+                    try:
+                        from agent.assess_me import (
+                            assess_conversation,
+                            build_finish_stop_assessment_message,
+                            is_assessment_message,
+                        )
+
+                        # Strip any prior assessment messages BEFORE evaluating.
+                        # Invariant: messages contains AT MOST ONE assess message at any time.
+                        # When injecting a new assess message, the old one is always removed.
+                        _prior_assess_count = sum(1 for m in messages if is_assessment_message(m))
+                        messages[:] = [m for m in messages if not is_assessment_message(m)]
+                        if _prior_assess_count > 0:
+                            logger.debug(
+                                "finish-stop assess: stripped %d prior assess message(s) before evaluation",
+                                _prior_assess_count,
+                            )
+
+                        # Temporarily append final_msg so the assessor can see the full conclusion
+                        messages.append(final_msg)
+
+                        _assess_result = assess_conversation(
+                            messages=messages,
+                            scenario="finish_stop",
+                        )
+
+                        if _assess_result:
+                            if _assess_result.get("status") == "on_track":
+                                # Assessment passed: keep final_msg in messages, continue to verification
+                                logger.debug(
+                                    "finish-stop assess: no issues found, final_msg retained, continuing to verification"
+                                )
+                            else:
+                                # Issues found: remove final_msg, inject feedback, continue the loop
+                                _assess_continue = True
+                                messages.pop()  # Remove final_msg from messages
+
+                                _assess_msg = build_finish_stop_assessment_message(
+                                    status=_assess_result.get("status", "needs_correction"),
+                                    issues=_assess_result.get("issues"),
+                                    suggestions=_assess_result.get("suggestions"),
+                                    blocker=_assess_result.get("blocker"),
+                                    next_action=_assess_result.get("next_action"),
+                                )
+                                # Emit the assessment candidate as interim so user sees it
+                                final_msg["finish_reason"] = "assess_feedback"
+                                final_msg["_assess_feedback_candidate"] = True
+                                agent._emit_interim_assistant_message(final_msg)
+                                try:
+                                    agent._flush_messages_to_session_db(messages, conversation_history)
+                                except Exception:
+                                    logger.debug("assess interim flush failed", exc_info=True)
+                                # Inject assessment feedback as a user message
+                                messages.append(_assess_msg)
+                                agent._session_messages = messages
+                                logger.debug(
+                                    "finish-stop assess: issues found, status=%s, issues=%d, final_msg removed, injected feedback and continuing",
+                                    _assess_result.get("status"),
+                                    len(_assess_result.get("issues", [])),
+                                )
+                                # Clear final_response to mark this as a continue
+                                _pending_verification_response = final_response
+                                _pending_verification_response_previewed = (
+                                    agent._interim_content_was_streamed(final_response or "")
+                                )
+                                final_response = None
+                                continue
+                        else:
+                            # Assessment failed (returned None): remove final_msg and fall through
+                            messages.pop()
+
+                        # _assess_result is None: fall through to verification
+                    except Exception:
+                        logger.debug("assess finish-stop check failed", exc_info=True)
+                        # Ensure final_msg is removed if it was added
+                        if final_msg in messages:
+                            messages.remove(final_msg)
+                        _assess_continue = False
+
+                if _assess_continue:
+                    continue
 
                 try:
                     from agent.verification_stop import (

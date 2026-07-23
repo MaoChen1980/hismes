@@ -1536,6 +1536,21 @@ def init_agent(
     except Exception:
         agent.show_commentary = True
 
+    # Periodic mid-loop assessment interval (None = disabled, int = every N API calls).
+    # Loaded from agent.assess_interval in config.yaml.
+    try:
+        _agent_section = _agent_cfg.get("agent", {})
+        if isinstance(_agent_section, dict):
+            _assess_raw = _agent_section.get("assess_interval")
+            if _assess_raw is None or _assess_raw == 0:
+                agent._assess_interval = None
+            else:
+                agent._assess_interval = max(1, int(_assess_raw))
+        else:
+            agent._assess_interval = None
+    except Exception:
+        agent._assess_interval = None
+
     # LM Studio can either be explicitly preloaded through LM Studio's
     # management API (the historical Hermes behavior) or left to LM Studio's
     # just-in-time / Auto-Evict chat-completions path.  Keep the default
